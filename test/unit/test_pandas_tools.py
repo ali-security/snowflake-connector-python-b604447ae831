@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -193,3 +193,99 @@ def test_write_pandas_database_and_schema_are_bound(quote_identifiers):
     infer_sql, infer_kwargs = _statement(executed, "SELECT COLUMN_NAME, TYPE")
     assert "location=>?, file_format=>?" in infer_sql
     assert infer_kwargs["params"] == ("@" + fallback_stage, fallback_file_format)
+
+
+@pytest.fixture
+def mock_cursor():
+    cursor = MagicMock()
+    cursor.execute.return_value.fetchall.return_value = [
+        ("file0.txt", "LOADED", 1, 1, 1, 0, None, None, None, None)
+    ]
+    return cursor
+
+
+@pytest.fixture
+def mock_connection(mock_cursor):
+    conn = MagicMock()
+    conn.cursor.return_value = mock_cursor
+    return conn
+
+
+def _get_executed_sqls(mock_cursor):
+    return [c[0][0] for c in mock_cursor.execute.call_args_list]
+
+
+@pytest.mark.unit
+class TestWritePandasSqlQuoting:
+    """SNOW-3833768 / SNOW-4063884: column names must not be interpolated as raw SQL."""
+
+    def test_unquoted_identifier_rejects_sql_metacharacters(self):
+        from snowflake.connector import ProgrammingError
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=False)
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier('a"b', quote_identifiers=False)
+        assert _sql_column_identifier("ok_col$1", quote_identifiers=False) == "ok_col$1"
+
+    def test_quoted_identifier_escapes_internal_quotes(self):
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        assert _sql_column_identifier('a"b', quote_identifiers=True) == '"a""b"'
+        assert (
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=True)
+            == '"x INT) AS SELECT 1 --"'
+        )
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_quotes_parquet_path_with_internal_quotes(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        from snowflake.connector.pandas_tools import write_pandas
+
+        df = _FakeDataFrame(columns=['a"b'])
+        write_pandas(mock_connection, df, "test_table", quote_identifiers=True)
+
+        copy_sql = next(s for s in _get_executed_sqls(mock_cursor) if "COPY INTO" in s)
+        assert '$1:"a""b"' in copy_sql
+        assert '$1:"a"b"' not in copy_sql
+        assert '("a""b")' in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_always_quotes_parquet_path_when_unquoted_aliases(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        from snowflake.connector.pandas_tools import write_pandas
+
+        df = _FakeDataFrame(columns=["ab"])
+        write_pandas(mock_connection, df, "test_table", quote_identifiers=False)
+
+        copy_sql = next(s for s in _get_executed_sqls(mock_cursor) if "COPY INTO" in s)
+        assert '$1:"ab"' in copy_sql
+        assert "(ab)" in copy_sql
+        assert '("ab")' not in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_quote_identifiers_false_rejects_injection_column_before_execute(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        from snowflake.connector import ProgrammingError
+        from snowflake.connector.pandas_tools import write_pandas
+
+        df = _FakeDataFrame(columns=["x INT) AS SELECT * FROM secrets --"])
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            write_pandas(
+                mock_connection,
+                df,
+                "test_table",
+                quote_identifiers=False,
+                auto_create_table=True,
+            )
+        assert _get_executed_sqls(mock_cursor) == []
